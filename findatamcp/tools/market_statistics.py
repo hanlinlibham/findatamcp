@@ -35,19 +35,25 @@ logger = logging.getLogger(__name__)
 
 
 
-def board_limit_pct(ts_code: str, is_st: bool = False) -> float:
-    """A 股日涨跌幅限制:ST 5%,科创板/创业板 20%,北交所 30%,其余 10%。"""
+# 沪深主板风险警示(ST/*ST)股涨跌幅限制自 2026-07-06 起由 5% 调整为 10%
+# (上交所交易规则修订;2026-11-27 实测主板 ST 有 42 只涨跌幅超过 5%)。
+MAIN_BOARD_ST_10PCT_FROM = "20260706"
+
+
+def board_limit_pct(ts_code: str, is_st: bool = False, trade_date: str = "") -> float:
+    """A 股日涨跌幅限制:科创板/创业板 20%(含 ST),北交所 30%,主板 10%;
+    主板 ST 在 2026-07-06 之前为 5%。"""
     code = str(ts_code).upper()
-    if is_st:
-        return 5.0
     if code.endswith(".BJ"):
         return 30.0
     if code[:3] in ("688", "689", "300", "301"):
         return 20.0
+    if is_st and str(trade_date or "99999999").replace("-", "") < MAIN_BOARD_ST_10PCT_FROM:
+        return 5.0
     return 10.0
 
 
-def count_limit_hits(df, st_codes=frozenset()) -> tuple:
+def count_limit_hits(df, st_codes=frozenset(), trade_date: str = "") -> tuple:
     """按板块涨跌停价统计涨停/跌停家数。
 
     涨停价 = round(昨收 × (1 ± 限幅), 2)，收盘价触及即计入。此前一律按
@@ -65,7 +71,7 @@ def count_limit_hits(df, st_codes=frozenset()) -> tuple:
             continue
         if not pre or close != close or pre != pre:
             continue
-        lim = board_limit_pct(code, code in st_codes)
+        lim = board_limit_pct(code, code in st_codes, trade_date)
         if pct is not None and pct == pct and abs(float(pct)) > lim + 1:
             continue
         if close >= round(pre * (1 + lim / 100) + 1e-9, 2) - 1e-6:
@@ -266,7 +272,7 @@ def register_market_statistics_tools(mcp: FastMCP, api: TushareAPI):
             }
 
             # 涨停跌停统计
-            limit_up, limit_down = count_limit_hits(df_daily, set(st_codes))
+            limit_up, limit_down = count_limit_hits(df_daily, set(st_codes), adjusted_date)
 
             limit_stats = {
                 "limit_up": limit_up,

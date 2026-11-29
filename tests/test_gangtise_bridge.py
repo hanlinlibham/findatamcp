@@ -154,8 +154,13 @@ def test_limit_hits_respect_board_limits():
     assert count_limit_hits(df) == (5, 1)
 
 
-def test_limit_hits_st_is_five_percent():
+def test_st_limits_by_board_and_date():
     from findatamcp.tools.market_statistics import count_limit_hits
-    df = pd.DataFrame({"ts_code": ["600004.SH"], "pre_close": [4.00], "close": [4.20], "pct_chg": [5.0]})
-    assert count_limit_hits(df, {"600004.SH"}) == (1, 0)
-    assert count_limit_hits(df) == (0, 0)
+    five = pd.DataFrame({"ts_code": ["600004.SH"], "pre_close": [4.00], "close": [4.20], "pct_chg": [5.0]})
+    ten = pd.DataFrame({"ts_code": ["600004.SH"], "pre_close": [4.00], "close": [4.40], "pct_chg": [10.0]})
+    cyb = pd.DataFrame({"ts_code": ["300004.SZ"], "pre_close": [4.00], "close": [4.80], "pct_chg": [20.0]})
+    st = {"600004.SH", "300004.SZ"}
+    assert count_limit_hits(five, st, "20260603") == (1, 0)    # 主板 ST,调整前 5%
+    assert count_limit_hits(five, st, "20261127") == (0, 0)    # 调整后 5% 不是涨停
+    assert count_limit_hits(ten, st, "20261127") == (1, 0)     # 调整后 10%
+    assert count_limit_hits(cyb, st, "20260603") == (1, 0)     # 创业板 ST 一直 20%
