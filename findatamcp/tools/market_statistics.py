@@ -34,6 +34,46 @@ from .constants import INCLUDE_UI_DESCRIPTION
 logger = logging.getLogger(__name__)
 
 
+
+def board_limit_pct(ts_code: str, is_st: bool = False) -> float:
+    """A 股日涨跌幅限制:ST 5%,科创板/创业板 20%,北交所 30%,其余 10%。"""
+    code = str(ts_code).upper()
+    if is_st:
+        return 5.0
+    if code.endswith(".BJ"):
+        return 30.0
+    if code[:3] in ("688", "689", "300", "301"):
+        return 20.0
+    return 10.0
+
+
+def count_limit_hits(df, st_codes=frozenset()) -> tuple:
+    """按板块涨跌停价统计涨停/跌停家数。
+
+    涨停价 = round(昨收 × (1 ± 限幅), 2)，收盘价触及即计入。此前一律按
+    |涨跌幅| ≥ 9.9% 判定，把创业板/科创板涨 10%–19.9% 的股票全算成涨停
+    (2026-11-27 报 1419 只)。新股上市初期不设涨跌幅，涨跌超出限幅 1 个点以上的不计。
+    """
+    up = down = 0
+    if df is None or len(df) == 0 or not {"ts_code", "close", "pre_close"} <= set(df.columns):
+        return 0, 0
+    for code, close, pre, pct in zip(df["ts_code"], df["close"], df["pre_close"],
+                                     df.get("pct_chg", [None] * len(df))):
+        try:
+            close, pre = float(close), float(pre)
+        except (TypeError, ValueError):
+            continue
+        if not pre or close != close or pre != pre:
+            continue
+        lim = board_limit_pct(code, code in st_codes)
+        if pct is not None and pct == pct and abs(float(pct)) > lim + 1:
+            continue
+        if close >= round(pre * (1 + lim / 100) + 1e-9, 2) - 1e-6:
+            up += 1
+        elif close <= round(pre * (1 - lim / 100) + 1e-9, 2) + 1e-6:
+            down += 1
+    return up, down
+
 def _coerce_code_list(v):
     """容错：模型有时把代码列表序列化成 JSON 字符串或逗号/空格分隔串传入。"""
     if v is None or isinstance(v, list):
@@ -175,22 +215,22 @@ def register_market_statistics_tools(mcp: FastMCP, api: TushareAPI):
                     mask = df_daily['ts_code'].apply(market_filters[market])
                     df_daily = df_daily[mask]
 
-            # 排除 ST 股票
-            if not include_st:
-                # 获取股票基本信息来过滤 ST
-                try:
-                    df_basic = await cache.cached_call(
-                        api.pro.stock_basic,
-                        cache_type="basic",
-                        exchange='',
-                        list_status='L',
-                        fields='ts_code,name'
-                    )
-                    if not df_basic.empty:
-                        st_codes = df_basic[df_basic['name'].str.contains('ST', case=False, na=False)]['ts_code'].tolist()
+            # 排除 ST 股票(ST 名单同时用于 5% 涨跌停判定)
+            st_codes: list = []
+            try:
+                df_basic = await cache.cached_call(
+                    api.pro.stock_basic,
+                    cache_type="basic",
+                    exchange='',
+                    list_status='L',
+                    fields='ts_code,name'
+                )
+                if not df_basic.empty:
+                    st_codes = df_basic[df_basic['name'].str.contains('ST', case=False, na=False)]['ts_code'].tolist()
+                    if not include_st:
                         df_daily = df_daily[~df_daily['ts_code'].isin(st_codes)]
-                except Exception as e:
-                    logger.warning(f"⚠️ 过滤ST股票失败: {e}")
+            except Exception as e:
+                logger.warning(f"⚠️ 过滤ST股票失败: {e}")
 
             total_stocks = len(df_daily)
             if total_stocks == 0:
@@ -226,8 +266,7 @@ def register_market_statistics_tools(mcp: FastMCP, api: TushareAPI):
             }
 
             # 涨停跌停统计
-            limit_up = int((pct_chg >= 9.9).sum())  # 简化判断，实际可能需要考虑ST
-            limit_down = int((pct_chg <= -9.9).sum())
+            limit_up, limit_down = count_limit_hits(df_daily, set(st_codes))
 
             limit_stats = {
                 "limit_up": limit_up,

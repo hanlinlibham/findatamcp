@@ -358,12 +358,25 @@ findatamcp/
 
 ```bash
 TUSHARE_TOKEN=your_token_here       # 必需
+GANGTISE_ACCESS_KEY=...              # 可选：配置后日线行情优先走 Gangtise
+GANGTISE_SECRET_KEY=...
+# FINDATA_GANGTISE=0                 # 关闭 Gangtise 优先（默认：有凭证即开启）
 MCP_SERVER_HOST=127.0.0.1
 MCP_SERVER_PORT=8006
 MCP_TRANSPORT=streamable-http        # 或 sse
 LOG_LEVEL=INFO
 PYTHONUNBUFFERED=1
 ```
+
+### 数据源：Gangtise 优先，Tushare 兜底
+
+配置 Gangtise 凭证后，`daily` / `index_daily` / `fund_daily` / `hk_daily` / `us_daily`
+先走 Gangtise OpenAPI，结果转成 Tushare 的列名、单位和排序（见
+`findatamcp/cache/gangtise_bridge.py` 顶部说明），工具代码与输出格式不变。以下情况自动回退
+Tushare：超出 Gangtise 历史范围（本账号约近 3 年）、全历史请求、深市指数（成交额口径不同）、
+中证 `.CSI` 等不支持的代码、带 `adj` 等额外参数、Gangtise 报错或无数据。资金流、
+`daily_basic`、申万 `sw_daily`、财务与宏观仍走 Tushare。命中与回退次数见缓存统计里的
+`gangtise` 字段。
 
 ## 测试
 
