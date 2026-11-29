@@ -7,7 +7,7 @@
 
 import logging
 from typing import Annotated, Dict, Any, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 from fastmcp import FastMCP
 from fastmcp.server.apps import AppConfig
 from pydantic import Field
@@ -28,9 +28,75 @@ DATA_TABLE_APP = AppConfig(
 
 logger = logging.getLogger("findatamcp.market_flow")
 
+# 口语板块名 → 申万 2021 行业名
+SW_ALIASES = {
+    "家电": "家用电器", "医药": "医药生物", "医疗": "医药生物", "军工": "国防军工",
+    "地产": "房地产", "有色": "有色金属", "化工": "基础化工", "券商": "证券",
+    "农业": "农林牧渔", "建材": "建筑材料", "建筑": "建筑装饰", "零售": "商贸零售",
+    "纺织": "纺织服饰", "食品": "食品饮料", "饮料": "食品饮料",
+}
+_LEVEL_RANK = {"L1": 0, "L2": 1, "L3": 2}
+
+
+def resolve_sw_index(df, sector_name: str) -> Optional[tuple]:
+    """Pick the SW2021 index for a colloquial sector name.
+
+    Exact name (after alias, ignoring Ⅰ/Ⅱ/Ⅲ) beats substring; within a tier the
+    highest level (L1 > L2 > L3) and then the shortest name wins.
+    """
+    q = str(sector_name or "").strip()
+    for suffix in ("行业", "板块", "概念", "股"):
+        if q.endswith(suffix) and len(q) > len(suffix):
+            q = q[: -len(suffix)]
+    q = SW_ALIASES.get(q, q)
+    if not q:
+        return None
+    rows = []
+    for r in df.itertuples():
+        norm = str(r.industry_name).rstrip("ⅠⅡⅢ")
+        if norm.startswith("非") or norm.startswith("其他"):
+            continue
+        tier = 0 if norm == q else (1 if q in norm else None)
+        if tier is None:
+            continue
+        rows.append((tier, _LEVEL_RANK.get(str(r.level), 9), len(norm), r.index_code, str(r.industry_name), str(r.level)))
+    if not rows:
+        return None
+    rows.sort()
+    _, _, _, code, name, level = rows[0]
+    return code, f"申万{name}({level})"
+
 
 def register_market_flow_tools(mcp: FastMCP, api: TushareAPI):
     """注册市场流向工具"""
+
+    async def _resolve_sw_index(sector_name: str) -> Optional[tuple]:
+        """sector name → (index_code, display name) via SW2021 index_classify."""
+        df = await cache.cached_call(api.pro.index_classify, cache_type="basic", src="SW2021")
+        if df is None or df.empty:
+            return None
+        return resolve_sw_index(df, sector_name)
+
+    async def _latest_daily_basic_snapshot():
+        """Whole-market daily_basic for the most recent trading day that has data."""
+        today = datetime.now()
+        cal = await cache.cached_call(
+            api.pro.trade_cal, cache_type="basic", exchange="SSE",
+            start_date=(today - timedelta(days=20)).strftime("%Y%m%d"),
+            end_date=today.strftime("%Y%m%d"), is_open="1",
+        )
+        dates = sorted(cal["cal_date"].astype(str).tolist(), reverse=True) if cal is not None and not cal.empty else []
+        for d in dates[:3]:  # today's snapshot may not be published yet
+            df = await cache.cached_call(
+                api.pro.daily_basic, cache_type="daily", trade_date=d,
+                fields="ts_code,trade_date,total_mv,circ_mv,pe_ttm,pb,turnover_rate",
+            )
+            if df is not None and not df.empty:
+                if len(df) >= 6000:
+                    logger.warning(f"daily_basic({d}) 返回 {len(df)} 行,可能触及单次上限")
+                return df
+        return None
+
 
     @mcp.tool(tags={"行业板块"}, app=AppConfig(resource_uri="ui://findata/data-table", visibility=["model", "app"]))
     async def get_sector_top_stocks(
@@ -95,48 +161,37 @@ def register_market_flow_tools(mcp: FastMCP, api: TushareAPI):
             sector_stocks = None
             data_source = None
 
-            # 方案A: 优先尝试申万行业指数（最精准）
+            # 方案A: 申万 2021 行业分类(index_classify 给出官方 L1/L2/L3 层级)。
+            # 2026-11-29 修:旧逻辑在 index_basic 名称里模糊匹配并「优先二级」,
+            # "医药"落到医药商业Ⅱ、"汽车"落到汽车服务Ⅱ;且未过滤已调出成分,
+            # 煤炭/房地产榜里混进地产、元器件股。现改为:精确名 > 包含,同档取最高层级;
+            # 成分只取 is_new=='Y'。
             try:
-                df_sw_index = await cache.cached_call(
-                    api.pro.index_basic,
-                    cache_type="basic",
-                    market='SW',
-                    fields='ts_code,name'
-                )
-
-                if not df_sw_index.empty:
-                    # 模糊匹配行业名称
-                    matched = df_sw_index[df_sw_index['name'].str.contains(sector_name, case=False, na=False)]
-
-                    if not matched.empty:
-                        # 优先选择二级行业（包含"Ⅱ"），更精准
-                        level2 = matched[matched['name'].str.contains('Ⅱ', na=False)]
-                        index_code = level2['ts_code'].iloc[0] if not level2.empty else matched['ts_code'].iloc[0]
-                        index_name = level2['name'].iloc[0] if not level2.empty else matched['name'].iloc[0]
-
-                        # 获取成分股
-                        df_members = await cache.cached_call(
-                            api.pro.index_member,
+                resolved_index = await _resolve_sw_index(sector_name)
+                if resolved_index is not None:
+                    index_code, index_name = resolved_index
+                    df_members = await cache.cached_call(
+                        api.pro.index_member,
+                        cache_type="basic",
+                        index_code=index_code,
+                    )
+                    if df_members is not None and not df_members.empty:
+                        if 'is_new' in df_members.columns:
+                            df_members = df_members[df_members['is_new'] == 'Y']
+                        target_codes = df_members['con_code'].drop_duplicates().tolist()
+                    if target_codes:
+                        data_source = f"申万指数-{index_name}"
+                        df_basic = await cache.cached_call(
+                            api.pro.stock_basic,
                             cache_type="basic",
-                            index_code=index_code
+                            exchange='',
+                            list_status='L',
+                            fields='ts_code,symbol,name,industry,market'
                         )
-
-                        if not df_members.empty:
-                            target_codes = df_members['con_code'].tolist()
-                            data_source = f"申万指数-{index_name}"
-
-                            # 获取股票名称等基本信息
-                            df_basic = await cache.cached_call(
-                                api.pro.stock_basic,
-                                cache_type="basic",
-                                exchange='',
-                                list_status='L',
-                                fields='ts_code,symbol,name,industry,market'
-                            )
-                            sector_stocks = df_basic[df_basic['ts_code'].isin(target_codes)]
-
+                        sector_stocks = df_basic[df_basic['ts_code'].isin(target_codes)]
             except Exception as e:
-                pass  # fallback到通用分类
+                logger.warning(f"申万行业解析失败,回退通用分类: {sector_name}: {e}")
+                target_codes = []
 
             # 方案B: Fallback到 stock_basic 的 industry 字段
             if not target_codes:
@@ -172,57 +227,25 @@ def register_market_flow_tools(mcp: FastMCP, api: TushareAPI):
                 target_codes = sector_stocks['ts_code'].tolist()
                 data_source = "通用行业分类"
 
-            # ===== 第2步：并发获取市值数据 =====
-            # 限制数量避免过多API调用
-            if len(target_codes) > 100:
-                target_codes = target_codes[:100]
-
-            # 分批并发（每批20只），避免触发频控
-            import asyncio
-            batch_size = 20
-            all_mv_data = []
-            failed_codes = []
-
-            for i in range(0, len(target_codes), batch_size):
-                batch_codes = target_codes[i:i+batch_size]
-
-                # 并发查询这一批
-                tasks = [
-                    cache.cached_call(
-                        api.pro.daily_basic,
-                        cache_type="daily",
-                        ts_code=code,
-                        fields='ts_code,trade_date,total_mv,circ_mv,pe_ttm,pb,turnover_rate',
-                        limit=1
-                    )
-                    for code in batch_codes
-                ]
-
-                # 等待这一批完成
-                try:
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-                    for code, result in zip(batch_codes, results):
-                        if isinstance(result, Exception):
-                            failed_codes.append(code)
-                        elif result is not None and not result.empty:
-                            all_mv_data.append(result)
-                        else:
-                            failed_codes.append(code)
-
-                except Exception as e:
-                    failed_codes.extend(batch_codes)
-
-                # 批次间延迟，避免频控
-                if i + batch_size < len(target_codes):
-                    await asyncio.sleep(0.1)
-
-            if not all_mv_data:
+            # ===== 第2步：市值/估值快照(全市场一次取) =====
+            # 2026-11-29 修:旧逻辑每只股票各调一次 daily_basic,一个板块几十次,
+            # 连查几个板块就撞 Tushare 200 次/分钟限额,整板块报"无法获取任何股票的
+            # 市值数据"。现按交易日一次取全市场(约 5400 行,单次上限 6000),再筛成分。
+            df_all_mv = await _latest_daily_basic_snapshot()
+            if df_all_mv is None or df_all_mv.empty:
                 return build_error_response(
-                    error=f"无法获取任何股票的市值数据（{len(failed_codes)}只失败）",
+                    error="无法获取市值快照(daily_basic)",
                     error_code=ErrorCode.NO_DATA,
                     data={"sector": sector_name},
                 )
+            df_mv_sector = df_all_mv[df_all_mv['ts_code'].isin(target_codes)]
+            if df_mv_sector.empty:
+                return build_error_response(
+                    error=f"板块成分在最新交易日没有市值数据（{len(target_codes)}只）",
+                    error_code=ErrorCode.NO_DATA,
+                    data={"sector": sector_name},
+                )
+            all_mv_data = [df_mv_sector]
 
             # 合并数据
             import pandas as pd

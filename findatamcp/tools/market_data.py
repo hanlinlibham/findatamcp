@@ -56,6 +56,25 @@ def _base_price(df):
     return float(df["close"].iloc[0])
 
 
+def format_amount_yi(amount, asset_type: str) -> str:
+    """Turnover → "N亿" text with the right unit per data source.
+
+    Verified 2026-11-29 against vol×price: Tushare daily / index_daily /
+    fund_daily report amount in 千元 (÷1e5 → 亿); hk_daily and us_daily in plain
+    currency units (÷1e8 → 亿港元 / 亿美元). The old summary divided everything
+    by 1e4, overstating A-shares 10× and HK/US 10000×.
+    """
+    if amount is None or amount != amount or not amount:
+        return "N/A"
+    if asset_type == "hk":
+        return f"{amount / 1e8:.2f}亿港元"
+    if asset_type == "us":
+        return f"{amount / 1e8:.2f}亿美元"
+    if asset_type == "global_index":
+        return "N/A"
+    return f"{amount / 1e5:.2f}亿"
+
+
 def register_market_tools(mcp: FastMCP, api: TushareAPI, db: Optional[EntityStore] = None):
     """注册行情数据工具"""
 
@@ -456,8 +475,7 @@ def register_market_tools(mcp: FastMCP, api: TushareAPI, db: Optional[EntityStor
             pct_chg = data.get("pct_chg")
             amount_val = data.get("amount")
             pct_sign = "+" if pct_chg is not None and pct_chg >= 0 else ""
-            amount_yi = round(amount_val / 10000, 2) if amount_val else "N/A"
-            summary = f"{ts_code}: 收盘{price}, 涨跌{pct_sign}{pct_chg}%, 成交{amount_yi}亿"
+            summary = f"{ts_code}: 收盘{price}, 涨跌{pct_sign}{pct_chg}%, 成交{format_amount_yi(amount_val, _asset_type)}"
 
             structured = {
                 "success": True,
