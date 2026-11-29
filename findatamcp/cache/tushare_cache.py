@@ -10,6 +10,8 @@ import asyncio
 import functools
 import logging
 
+from . import gangtise_bridge
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,10 +81,21 @@ class TushareCache:
         # 缓存未命中
         self._stats["misses"] += 1
         
+        loop = asyncio.get_running_loop()
+
+        # Gangtise 优先：能忠实提供的日线接口先走 Gangtise（结果已转成 Tushare
+        # 的列名/单位/排序），不支持或失败返回 None，继续走 Tushare。
+        api_name = gangtise_bridge.api_name_of(func)
+        if api_name in gangtise_bridge.SPECS:
+            bridged = await loop.run_in_executor(
+                None, lambda: gangtise_bridge.try_fetch(api_name, args, kwargs))
+            if bridged is not None:
+                self._put_to_cache(cache_key, bridged, cache_type)
+                return bridged
+
         # 关键优化：在线程池中执行同步的 Tushare API
         # 避免阻塞 asyncio 事件循环
         try:
-            loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(None, lambda: func(*args, **kwargs))
             
             # 写入缓存
@@ -204,7 +217,8 @@ class TushareCache:
             "hits": self._stats["hits"],
             "misses": self._stats["misses"],
             "hit_rate": f"{hit_rate:.2%}",
-            "cache_size": len(self._cache)
+            "cache_size": len(self._cache),
+            "gangtise": gangtise_bridge.stats(),
         }
     
     def __repr__(self) -> str:
